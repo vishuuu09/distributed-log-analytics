@@ -56,7 +56,6 @@ jobs:
 
       kafka:
         image: confluentinc/cp-kafka:7.5.0
-        depends_on: [zookeeper]
         env:
           KAFKA_BROKER_ID: 1
           KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -86,6 +85,18 @@ jobs:
 
       - name: Make mvnw executable
         run: chmod +x mvnw
+
+      - name: Wait for Kafka to be ready
+        run: |
+          for i in {1..60}; do
+            if nc -z kafka 9092; then
+              echo "Kafka is ready"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Kafka did not become ready"
+          exit 1
 
       - name: Cache Maven dependencies
         uses: actions/cache@v4
