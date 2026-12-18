@@ -89,7 +89,7 @@ jobs:
       - name: Wait for Kafka to be ready
         run: |
           for i in {1..60}; do
-            if nc -z kafka 9092; then
+            if nc -z 127.0.0.1 9092; then
               echo "Kafka is ready"
               exit 0
             fi
