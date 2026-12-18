@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: "log-ingestion-service"
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["log-ingestion-service:8081"]
+
+  - job_name: "log-processing-service"
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["log-processing-service:8082"]
+
+  - job_name: "analytics-service"
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["analytics-service:8083"]
+
+  - job_name: "api-gateway"
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["api-gateway:8080"]
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]

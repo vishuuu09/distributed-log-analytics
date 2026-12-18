@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  JAVA_VERSION: '21'
+  MAVEN_VERSION: '3.9.6'
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: loganalytics
+          POSTGRES_USER: devuser
+          POSTGRES_PASSWORD: devpass
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U devuser -d loganalytics"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: --health-cmd="redis-cli ping" --health-interval=10s --health-timeout=5s --health-retries=5
+
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.13.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: 'false'
+          ES_JAVA_OPTS: '-Xms512m -Xmx512m'
+        ports: ['9200:9200']
+        options: >-
+          --health-cmd="curl -f http://localhost:9200/_cluster/health || exit 1"
+          --health-interval=15s
+          --health-timeout=10s
+          --health-retries=10
+
+      zookeeper:
+        image: confluentinc/cp-zookeeper:7.5.0
+        env:
+          ZOOKEEPER_CLIENT_PORT: 2181
+          ZOOKEEPER_TICK_TIME: 2000
+        ports: ['2181:2181']
+
+      kafka:
+        image: confluentinc/cp-kafka:7.5.0
+        depends_on: [zookeeper]
+        env:
+          KAFKA_BROKER_ID: 1
+          KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+          KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        ports: ['9092:9092', '29092:29092']
+        options: >-
+          --health-cmd="kafka-broker-api-versions --bootstrap-server localhost:9092"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Make mvnw executable
+        run: chmod +x mvnw
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            ${{ runner.os }}-maven-
+
+      - name: Build all modules
+        run: ./mvnw -q -B package -DskipTests
+        env:
+          MAVEN_OPTS: '-Xmx2g'
+
+      - name: Run unit tests
+        run: ./mvnw -q test
+        env:
+          MAVEN_OPTS: '-Xmx2g'
+
+      - name: Run integration tests (if any)
+        run: ./mvnw -q verify -DskipITs=false
+        env:
+          MAVEN_OPTS: '-Xmx2g'
+
+      - name: Build Docker images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          docker build -t ghcr.io/${{ github.repository_owner }}/log-ingestion-service:${{ github.sha }} -f log-ingestion-service/Dockerfile .
+          docker build -t ghcr.io/${{ github.repository_owner }}/log-processing-service:${{ github.sha }} -f log-processing-service/Dockerfile .
+          docker build -t ghcr.io/${{ github.repository_owner }}/analytics-service:${{ github.sha }} -f analytics-service/Dockerfile .
+
+      - name: Push Docker images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker push ghcr.io/${{ github.repository_owner }}/log-ingestion-service:${{ github.sha }}
+          docker push ghcr.io/${{ github.repository_owner }}/log-processing-service:${{ github.sha }}
+          docker push ghcr.io/${{ github.repository_owner }}/analytics-service:${{ github.sha }}
+
+  docker-compose-smoke-test:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build images locally
+        run: |
+          docker build -t log-ingestion-service:local -f log-ingestion-service/Dockerfile .
+          docker build -t log-processing-service:local -f log-processing-service/Dockerfile .
+          docker build -t analytics-service:local -f analytics-service/Dockerfile .
+
+      - name: Start stack
+        run: docker compose up -d
+
+      - name: Wait for health
+        run: |
+          for i in {1..30}; do
+            if curl -sf http://localhost:8081/actuator/health | grep -q UP && \
+               curl -sf http://localhost:8082/actuator/health | grep -q UP && \
+               curl -sf http://localhost:8083/actuator/health | grep -q UP; then
+              echo "All services healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Services failed to become healthy"
+          docker compose logs
+          exit 1
+
+      - name: Smoke test ingestion
+        run: |
+          curl -sf -X POST http://localhost:8081/api/v1/logs \
+            -H 'Content-Type: application/json' \
+            -d '{"level":"INFO","logger":"test","message":"smoke test","source":"ci"}'
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

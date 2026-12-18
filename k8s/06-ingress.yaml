@@ -1,0 +1,37 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: log-analytics-ingress
+  namespace: log-analytics
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /$2
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: log-analytics.example.com
+      http:
+        paths:
+          - path: /ingestion(/|$)(.*)
+            pathType: Prefix
+            backend:
+              service:
+                name: log-ingestion-service
+                port:
+                  number: 8081
+          - path: /processing(/|$)(.*)
+            pathType: Prefix
+            backend:
+              service:
+                name: log-processing-service
+                port:
+                  number: 8082
+          - path: /analytics(/|$)(.*)
+            pathType: Prefix
+            backend:
+              service:
+                name: analytics-service
+                port:
+                  number: 8083
